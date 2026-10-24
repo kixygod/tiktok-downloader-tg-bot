@@ -1,5 +1,19 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 
+/** Only these diagnostic codes may be logged without exposing raw error details. */
+export function safeErrorCode(error: unknown): string {
+  if (!error || typeof error !== "object") return "UNKNOWN";
+  const details = error as { code?: unknown; message?: unknown };
+  const prefix = typeof details.message === "string"
+    ? details.message.match(/^([A-Z_]+)(?:\s|:|$)/)?.[1]
+    : undefined;
+  const allowed = ["MISCONF", "READONLY", "ENOSPC", "ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "ENOTFOUND", "EAI_AGAIN", "EPIPE"];
+  for (const code of [details.code, prefix]) {
+    if (typeof code === "string" && allowed.includes(code)) return code;
+  }
+  return "UNKNOWN";
+}
+
 /** Общий секрет для POST /stats без отдельной переменной окружения (тот же BOT_TOKEN у bot и worker). */
 export function deriveStatsIngestSecret(botToken: string): string {
   return createHmac("sha256", botToken)

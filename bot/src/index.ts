@@ -67,6 +67,7 @@ import {
 import {
   timingSafeEqualUtf8,
   toContainsLikePattern,
+  safeErrorCode,
 } from "./utils";
 import type { StatsBody } from "./types";
 import { initDB, pool, startJobsRetentionSchedule } from "./db";
@@ -106,7 +107,6 @@ if (!token) {
 
 const proxyUrl = process.env.HTTPS_PROXY || process.env.HTTP_PROXY;
 if (proxyUrl) {
-  console.log(`🔗 Configuring global proxy: ${proxyUrl}`);
   setGlobalDispatcher(new ProxyAgent(proxyUrl));
   console.log("✅ Global proxy configured for all HTTP requests");
 } else {
@@ -174,7 +174,7 @@ bot.on("message:text", async (ctx) => {
     }
   }
 
-  const jobs = await queue.getJobs(["waiting", "active"]);
+  const jobs = await queue.getJobs(["waiting", "active", "delayed"]);
   const urlsInQueue = new Set(
     jobs
       .map((j) => {
@@ -203,6 +203,7 @@ bot.on("message:text", async (ctx) => {
   const avgTime = await getAverageProcessingTime();
   const avgTimeSeconds = Math.round(avgTime / 1000);
   const from = ctx.message.from;
+  let addedCount = 0;
 
   for (let i = 0; i < toAdd.length; i++) {
     const extracted = toAdd[i];
@@ -221,33 +222,51 @@ bot.on("message:text", async (ctx) => {
       },
     });
 
-    await queue.add(
-      "download",
-      {
-        chatId: ctx.chat.id,
-        messageId: ctx.message.message_id,
-        messageThreadId: ctx.message.message_thread_id,
-        ackMessageId: ack.message_id,
-        url: extracted.url,
-        platform: extracted.platform,
-        userId: from?.id ?? null,
-        username: from?.username ?? null,
-        firstName: from?.first_name ?? null,
-        sizeLimitMB,
-      },
-      {
-        removeOnComplete: 500,
-        removeOnFail: 500,
-        attempts: 3,
-        backoff: { type: "exponential", delay: 5000 },
-        jobId: `${ctx.chat.id}:${ctx.message.message_id}:${i}`,
-      },
-    );
+    try {
+      await queue.add(
+        "download",
+        {
+          chatId: ctx.chat.id,
+          messageId: ctx.message.message_id,
+          messageThreadId: ctx.message.message_thread_id,
+          ackMessageId: ack.message_id,
+          url: extracted.url,
+          platform: extracted.platform,
+          userId: from?.id ?? null,
+          username: from?.username ?? null,
+          firstName: from?.first_name ?? null,
+          sizeLimitMB,
+        },
+        {
+          removeOnComplete: 500,
+          removeOnFail: 500,
+          attempts: 3,
+          backoff: { type: "exponential", delay: 5000 },
+          jobId: `${ctx.chat.id}:${ctx.message.message_id}:${i}`,
+        },
+      );
+      addedCount++;
+    } catch (error) {
+      console.error("Failed to enqueue download:", safeErrorCode(error));
+      const failure = "Не удалось подтвердить добавление ссылки в очередь. Попробуйте отправить её позже.";
+      try {
+        await ctx.api.editMessageText(ctx.chat.id, ack.message_id, failure);
+      } catch {
+        await ctx.reply(failure, {
+          reply_parameters: {
+            message_id: ctx.message.message_id,
+            allow_sending_without_reply: true,
+          },
+        }).catch((reportError) => {
+          console.error("Failed to report queue submission failure:", safeErrorCode(reportError));
+        });
+      }
+    }
   }
 
   if (duplicates > 0) {
     await ctx.reply(
-      `ℹ️ ${duplicates} ссылок уже в очереди, добавлено ${toAdd.length}.`,
+      `ℹ️ ${duplicates} ссылок уже в очереди, добавлено ${addedCount}.`,
       {
         reply_parameters: {
           message_id: ctx.message.message_id,

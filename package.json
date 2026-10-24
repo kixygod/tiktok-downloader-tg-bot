@@ -8,7 +8,10 @@
     "restart": "docker compose restart",
     "logs": "docker compose logs -f",
     "build": "docker compose build",
-    "dev": "docker compose up --build"
+    "dev": "docker compose up --build",
+    "test": "node --test scripts/*.test.mjs && npm --prefix bot test && npm --prefix worker test",
+    "type-check": "npm --prefix bot run type-check && npm --prefix worker run type-check",
+    "check": "npm test && npm run type-check && npm --prefix bot run build && npm --prefix worker run build"
   },
   "engines": {
     "node": ">=20.0.0"

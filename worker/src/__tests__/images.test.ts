@@ -66,6 +66,56 @@ describe("Telegram photo normalization (requires ffmpeg/ffprobe)", () => {
     expect(image.width + image.height).toBeLessThan(10000);
   });
 
+  it.each([[2100, 100], [100, 2100], [6000, 100], [100, 6000]])(
+    "pads a %i×%i panorama or portrait into Telegram's aspect-ratio limit",
+    async (width, height) => {
+      const file = fixture();
+      await runProcess("ffmpeg", [
+        "-v", "error", "-f", "lavfi", "-i", `color=c=blue:s=${width}x${height}`,
+        "-frames:v", "1", "-q:v", "2", "-y", file,
+      ]);
+
+      await normalizeImageForTelegram(file);
+
+      const { stdout } = await runProcess("ffprobe", [
+        "-v", "error", "-select_streams", "v:0", "-show_entries",
+        "stream=codec_name,width,height", "-of", "json", file,
+      ]);
+      const image = JSON.parse(stdout).streams[0];
+      expect(isTelegramPhoto(image)).toBe(true);
+      expect(Math.max(image.width, image.height)).toBeLessThanOrEqual(Math.min(5000, Math.max(width, height)));
+      expect(Math.min(image.width, image.height)).toBeGreaterThan(Math.min(width, height));
+      expect(readdirSync(path.dirname(file))).toEqual(["photo.jpg"]);
+
+      const normalized = readFileSync(file);
+      await normalizeImageForTelegram(file);
+      expect(readFileSync(file)).toEqual(normalized);
+    },
+  );
+
+  it.each([[2100, 1], [1, 2100], [20000, 2], [2, 20000]])(
+    "normalizes a %i×%i image without rounding its short edge to zero",
+    async (width, height) => {
+      const file = fixture();
+      await runProcess("ffmpeg", [
+        "-v", "error", "-f", "lavfi", "-i", `color=c=blue:s=${width}x${height},format=rgb24`,
+        "-frames:v", "1", "-c:v", "png", "-f", "image2", "-y", file,
+      ]);
+
+      await normalizeImageForTelegram(file);
+
+      const { stdout } = await runProcess("ffprobe", [
+        "-v", "error", "-select_streams", "v:0", "-show_entries",
+        "stream=codec_name,width,height,sample_aspect_ratio", "-of", "json", file,
+      ]);
+      const image = JSON.parse(stdout).streams[0];
+      expect(isTelegramPhoto(image)).toBe(true);
+      expect(image.sample_aspect_ratio).toBe("1:1");
+      expect(Math.max(image.width, image.height)).toBeLessThanOrEqual(5000);
+      expect(readdirSync(path.dirname(file))).toEqual(["photo.jpg"]);
+    },
+  );
+
   it("keeps a valid 5000×4999 JPEG under the strict side-sum limit", async () => {
     const file = fixture();
     await runProcess("ffmpeg", [

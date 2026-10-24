@@ -32,6 +32,7 @@ import { tikTokFallbackRequests, parseTikTokFallbackMedia, fetchSssTikMedia } fr
 import { normalizeImageForTelegram } from "./images";
 import { sendWithDocumentFallback } from "./imageDelivery";
 import { galleryDlPlatform, getGalleryDlImageUrls } from "./galleryDownload";
+import { publishCachedVideo } from "./cache";
 
 const redisUrl = process.env.REDIS_URL!;
 const queueName = process.env.QUEUE_NAME || "tiktok";
@@ -206,7 +207,7 @@ function saveToCache(sourcePath: string, url: string): void {
   try {
     const key = getCacheKey(url);
     const cachePath = path.join(CACHE_DIR, `${key}.mp4`);
-    copyFileSync(sourcePath, cachePath);
+    publishCachedVideo(sourcePath, cachePath);
     console.log(`📦 Видео сохранено в кэш: ${key}`);
   } catch (e) {
     console.warn("Не удалось сохранить в кэш:", e);

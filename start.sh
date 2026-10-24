@@ -46,6 +46,13 @@ else
     echo "⚙️ USE_XRAY=$XRAY_ENABLED → Xray ВКЛЮЧЕН, трафик пойдёт через прокси"
     USE_XRAY_FLAG=true
 
+    for config in xray/config.json xray/config-vless.json xray/config-shadowsocks.json; do
+        if [ ! -f "$config" ]; then
+            echo "❌ Не найден файл $config. Настройте прокси или укажите USE_XRAY=false."
+            exit 1
+        fi
+    done
+
     # Проверяем настройки VLESS только если Xray включён
     if grep -q "VLESS_SERVER_HOST" xray/config.json; then
         echo "❌ VLESS настройки не заполнены в xray/config.json!"
@@ -57,10 +64,10 @@ fi
 echo "✅ Проверки пройдены, запускаем сервисы..."
 
 # Определяем, какая команда docker compose доступна (V1 или V2)
-if command -v docker-compose &> /dev/null; then
-    DOCKER_COMPOSE_CMD="docker-compose"
-elif docker compose version &> /dev/null; then
+if docker compose version &> /dev/null; then
     DOCKER_COMPOSE_CMD="docker compose"
+elif command -v docker-compose &> /dev/null; then
+    DOCKER_COMPOSE_CMD="docker-compose"
 else
     echo "❌ Docker Compose не найден! Установите docker-compose или обновите Docker до версии с встроенным compose."
     exit 1
@@ -68,9 +75,8 @@ fi
 
 echo "🔧 Используется команда: $DOCKER_COMPOSE_CMD"
 
-# Останавливаем если уже запущены
-$DOCKER_COMPOSE_CMD down 2>/dev/null || true
-
+# Compose сам пересоздаст изменённые сервисы после успешной сборки.
+# Не останавливаем рабочий стек заранее: сборка может завершиться ошибкой.
 if [ "$USE_XRAY_FLAG" = "true" ]; then
     # Собираем и запускаем все сервисы, включая Xray (профиль xray)
     $DOCKER_COMPOSE_CMD --profile xray up -d --build

@@ -53,14 +53,15 @@ export async function normalizeImageForTelegram(file: string): Promise<void> {
     MAX_IMAGE_EDGE / height,
     (TELEGRAM_MAX_SIDE_SUM - 2) / (width + height),
   );
-  const targetWidth = Math.max(2, Math.floor(width * scale));
-  const targetHeight = Math.max(2, Math.floor(height * scale));
+  const targetWidth = Math.max(2, Math.floor(width * scale / 2) * 2);
+  const targetHeight = Math.max(2, Math.floor(height * scale / 2) * 2);
   const converted = `${file}.converted.jpg`;
   const filter = [
-    `[0:v:0]scale=w='min(iw,${targetWidth})':h='min(ih,${targetHeight})':force_original_aspect_ratio=decrease:force_divisible_by=2[foreground]`,
+    `[0:v:0]scale=w=${targetWidth}:h=${targetHeight},setsar=1[foreground]`,
     "color=c=white:s=1x1[background]",
     "[background][foreground]scale2ref[background_scaled][foreground_scaled]",
-    "[background_scaled][foreground_scaled]overlay=shortest=1:format=auto,format=yuvj420p[out]",
+    "[background_scaled][foreground_scaled]overlay=shortest=1:format=auto,format=yuvj420p[composited]",
+    "[composited]pad=w='max(iw,ceil(ih/20/2)*2)':h='max(ih,ceil(iw/20/2)*2)':x=(ow-iw)/2:y=(oh-ih)/2:color=white,setsar=1[out]",
   ].join(";");
 
   try {
