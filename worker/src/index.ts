@@ -13,7 +13,6 @@ import {
   readdirSync,
   renameSync,
   copyFileSync,
-  writeFileSync,
   readFileSync,
   chmodSync,
 } from "node:fs";
@@ -32,7 +31,7 @@ import { tikTokFallbackRequests, parseTikTokFallbackMedia, fetchSssTikMedia } fr
 import { normalizeImageForTelegram } from "./images";
 import { sendWithDocumentFallback } from "./imageDelivery";
 import { galleryDlPlatform, getGalleryDlImageUrls } from "./galleryDownload";
-import { publishCachedVideo } from "./cache";
+import { pinCachedFiles, publishCachedAlbum, publishCachedVideo } from "./cache";
 
 const redisUrl = process.env.REDIS_URL!;
 const queueName = process.env.QUEUE_NAME || "tiktok";
@@ -59,6 +58,7 @@ const statsIngestSecret =
   deriveStatsIngestSecret(process.env.TELEGRAM_BOT_TOKEN ?? "");
 const SIZE_LIMIT_MB = Number(process.env.SIZE_LIMIT_MB || "50");
 const MAX_BYTES = SIZE_LIMIT_MB * 1024 * 1024;
+const MAX_CONCURRENCY = Number(process.env.MAX_CONCURRENCY || "5");
 
 const TMP_DIR = "/tmp/downloads";
 const CACHE_DIR = path.join(TMP_DIR, "cache");
@@ -97,9 +97,12 @@ type SharedCacheHit =
   | { kind: "images"; paths: string[] };
 
 /** Видео или уже собранный альбом в cache/ по каноническому URL. */
-function probeLocalSharedCache(expandedUrl: string): SharedCacheHit | null {
+function probeLocalSharedCache(expandedUrl: string, jobDir: string): SharedCacheHit | null {
   const video = getCachedVideoPath(expandedUrl);
-  if (video) return { kind: "video", path: video };
+  if (video) {
+    const pinned = pinCachedFiles([video], jobDir);
+    if (pinned) return { kind: "video", path: pinned[0] };
+  }
 
   const key = getCacheKey(expandedUrl);
   const dir = path.join(CACHE_DIR, key);
@@ -121,7 +124,8 @@ function probeLocalSharedCache(expandedUrl: string): SharedCacheHit | null {
       if (!existsSync(fp)) return null;
       paths.push(fp);
     }
-    return { kind: "images", paths };
+    const pinned = pinCachedFiles(paths, jobDir);
+    return pinned ? { kind: "images", paths: pinned } : null;
   } catch {
     return null;
   }
@@ -160,47 +164,23 @@ async function releaseDownloadLock(
 async function waitPeerDownload(
   expandedUrl: string,
   lockKey: string,
+  jobDir: string,
   maxWaitMs: number,
 ): Promise<SharedCacheHit | "retry"> {
   const deadline = Date.now() + maxWaitMs;
   while (Date.now() < deadline) {
-    const hit = probeLocalSharedCache(expandedUrl);
+    const hit = probeLocalSharedCache(expandedUrl, jobDir);
     if (hit) return hit;
     if ((await connection.exists(lockKey)) !== 1) {
-      const hit2 = probeLocalSharedCache(expandedUrl);
+      const hit2 = probeLocalSharedCache(expandedUrl, jobDir);
       if (hit2) return hit2;
       return "retry";
     }
     await sleep(250);
   }
-  const hit3 = probeLocalSharedCache(expandedUrl);
+  const hit3 = probeLocalSharedCache(expandedUrl, jobDir);
   if (hit3) return hit3;
   return "retry";
-}
-
-async function serveFromSharedCache(
-  hit: SharedCacheHit,
-  job: Job,
-  started: number,
-  chatId: number,
-  messageId: number,
-  ackMessageId: number,
-): Promise<void> {
-  if (hit.kind === "video") {
-    console.log(`📦 Кэш-хит, используем сохранённое видео`);
-    const bytes = statSync(hit.path).size;
-    await bot.api.sendChatAction(chatId, "upload_video").catch(() => {});
-    await bot.api.sendVideo(chatId, new InputFile(hit.path), {
-      reply_to_message_id: messageId,
-    });
-    await bot.api.deleteMessage(chatId, ackMessageId).catch(() => {});
-    await recordStat(buildStatPayload(job, started, "cached", bytes));
-    return;
-  }
-  console.log(`📦 Кэш-хит (альбом, ${hit.paths.length} фото)`);
-  const totalBytes = hit.paths.reduce((sum, p) => sum + statSync(p).size, 0);
-  await sendImagesInBatches(chatId, hit.paths, messageId, ackMessageId);
-  await recordStat(buildStatPayload(job, started, "cached", totalBytes));
 }
 
 function saveToCache(sourcePath: string, url: string): void {
@@ -220,24 +200,14 @@ function saveImagesToCache(imagePaths: string[], expandedUrl: string): void {
   try {
     const key = getCacheKey(expandedUrl);
     const dir = path.join(CACHE_DIR, key);
-    if (existsSync(dir)) {
-      rmSync(dir, { recursive: true, force: true });
-    }
-    mkdirSync(dir, { recursive: true });
-    for (let i = 0; i < imagePaths.length; i++) {
-      copyFileSync(imagePaths[i], path.join(dir, `${i}.jpg`));
-    }
-    writeFileSync(
-      path.join(dir, "manifest.json"),
-      JSON.stringify({ type: "images", count: imagePaths.length }),
-    );
+    publishCachedAlbum(imagePaths, dir);
     console.log(`📦 Альбом сохранён в кэш: ${key} (${imagePaths.length} фото)`);
   } catch (e) {
     console.warn("Не удалось сохранить альбом в кэш:", e);
   }
 }
 
-function cleanCacheOnStartup(): void {
+function cleanOrphanedJobs(): void {
   try {
     const jobsDir = path.join(TMP_DIR, "jobs");
     if (existsSync(jobsDir)) {
@@ -246,6 +216,13 @@ function cleanCacheOnStartup(): void {
         if (Date.now() - statSync(dir).mtimeMs > CACHE_TTL_MS) rmSync(dir, { recursive: true, force: true });
       }
     }
+  } catch {
+    /* skip */
+  }
+}
+
+function cleanCache(): void {
+  try {
     const files = readdirSync(CACHE_DIR);
     const now = Date.now();
     let removed = 0;
@@ -757,6 +734,15 @@ async function downloadImages(imageUrls: string[], imageDir: string): Promise<st
   return downloadedImages.filter((p): p is string => p !== null);
 }
 
+function telegramTimeout(ms: number) {
+  // grammY's Node HTTP client types use the AbortSignal polyfill.
+  return AbortSignal.timeout(ms) as unknown as NonNullable<Parameters<typeof bot.api.getMe>[0]>;
+}
+
+async function uploadAction(chatId: number, action: "upload_photo" | "upload_document" | "upload_video") {
+  await bot.api.sendChatAction(chatId, action, undefined, telegramTimeout(3000)).catch(() => {});
+}
+
 async function sendImagesInBatches(
   chatId: number,
   images: string[],
@@ -770,7 +756,7 @@ async function sendImagesInBatches(
     const batch = images.slice(i, i + batchSize);
 
     try {
-      await bot.api.sendChatAction(chatId, "upload_photo").catch(() => {});
+      await uploadAction(chatId, "upload_photo");
       let documentFallbackAttempted = false;
 
       const delivery = await sendWithDocumentFallback(
@@ -798,7 +784,7 @@ async function sendImagesInBatches(
           });
           for (let imageIndex = 0; imageIndex < batch.length; imageIndex++) {
             if (imageIndex > 0) await sleep(1000);
-            await bot.api.sendChatAction(chatId, "upload_document").catch(() => {});
+            await uploadAction(chatId, "upload_document");
             await bot.api.sendDocument(chatId, new InputFile(batch[imageIndex]), {
               reply_to_message_id: messageId,
               ...(imageIndex === 0
@@ -835,7 +821,7 @@ async function sendImagesInBatches(
     }
   }
 
-  await bot.api.deleteMessage(chatId, ackMessageId).catch(() => {});
+  await bot.api.deleteMessage(chatId, ackMessageId, telegramTimeout(5000)).catch(() => {});
 }
 
 const TWITTER_UA =
@@ -1479,6 +1465,8 @@ async function recompressToTarget(
     ffmpegThreads,
     "-c:v",
     "libx264",
+    "-threads",
+    ffmpegThreads,
     "-preset",
     ffmpegPreset,
     "-b:v",
@@ -1515,10 +1503,93 @@ async function recordStat(payload: any): Promise<void> {
   catch (error) { journal.write("stats_outbox_error", { error: String(error) }); }
 }
 
+type PreparedMedia =
+  | { kind: "video"; path: string; status: "cached" | "success" | "compressed" }
+  | { kind: "images"; paths: string[]; status: "cached" | "success" }
+  | { kind: "too_large"; bytes: number };
+
+async function prepareMedia(
+  expandedUrl: string,
+  jobDir: string,
+  raw: string,
+  out: string,
+  onProgress: (percent: number) => void,
+): Promise<PreparedMedia> {
+  const isPinterest = galleryDlPlatform(expandedUrl) === "pinterest";
+  const pinterestImages = isPinterest
+    ? await tryGalleryDlImages(expandedUrl)
+    : [];
+  let result: { type: "video" | "images"; data: string | string[] };
+  if (pinterestImages.length > 0) {
+    result = { type: "images", data: pinterestImages };
+  } else {
+    try {
+      result = await ytDownload(expandedUrl, raw, onProgress);
+    } catch (downloadError) {
+      if (
+        isPinterest &&
+        /No video formats found/i.test(String(downloadError))
+      ) {
+        throw new NonRetryableDownloadError(
+          "Pinterest не отдал публичное изображение или видео без авторизации.",
+        );
+      }
+      throw downloadError;
+    }
+  }
+
+  if (result.type === "video" && isImagePath(result.data as string)) {
+    const galleryImages = await tryGalleryDlImages(expandedUrl);
+    if (galleryImages.length > 0) {
+      result = { type: "images", data: galleryImages };
+    } else {
+      throw new Error(
+        "yt-dlp returned an image file, but no public image URLs could be extracted",
+      );
+    }
+  }
+
+  if (result.type === "images") {
+    const imageUrls = result.data as string[];
+    const images = await downloadImages(imageUrls, jobDir);
+    if (images.length !== imageUrls.length || images.length === 0) {
+      throw new Error(`Incomplete album: ${images.length}/${imageUrls.length} images downloaded`);
+    }
+    const bytes = images.reduce((sum, image) => sum + statSync(image).size, 0);
+    if (bytes > MAX_BYTES) {
+      throw new NonRetryableDownloadError(`Image album too large (${bytes} > ${MAX_BYTES})`);
+    }
+    saveImagesToCache(images, expandedUrl);
+    return { kind: "images", paths: images, status: "success" };
+  }
+
+  const videoPath = result.data as string;
+  if (!existsSync(videoPath)) {
+    throw new Error(`Видео не найдено по пути ${videoPath}. Проверьте лог загрузки.`);
+  }
+  await ffprobeDurationMs(videoPath);
+  const bytes = statSync(videoPath).size;
+  console.log(`Downloaded ${bytes} bytes`);
+
+  if (bytes > MAX_BYTES) {
+    await recompressToTarget(videoPath, out, MAX_BYTES);
+    const compressedBytes = statSync(out).size;
+    if (compressedBytes > MAX_BYTES) return { kind: "too_large", bytes: compressedBytes };
+    saveToCache(out, expandedUrl);
+    return { kind: "video", path: out, status: "compressed" };
+  }
+
+  saveToCache(videoPath, expandedUrl);
+  return { kind: "video", path: videoPath, status: "success" };
+}
+
+cleanOrphanedJobs();
+cleanCache();
+
 const worker = new Worker(
   queueName,
   async (job: Job) => {
-    const { url, chatId, messageId, ackMessageId, sizeLimitMB } =
+    const { url, chatId, messageId, ackMessageId } =
       job.data as JobData;
     const started = Date.now();
     const id = randomUUID();
@@ -1526,250 +1597,106 @@ const worker = new Worker(
     const raw = path.join(jobDir, `${id}.mp4`);
     const out = path.join(jobDir, `${id}.out.mp4`);
 
+    let progressUpdate: Promise<unknown> | undefined;
+    const onProgress = (percent: number) => {
+      if (progressUpdate) return;
+      progressUpdate = bot.api.editMessageText(
+        chatId,
+        ackMessageId,
+        percent < 100 ? `Загрузка… ${percent}%` : "Обработка…",
+        undefined,
+        telegramTimeout(3000),
+      ).catch(() => {}).finally(() => { progressUpdate = undefined; });
+    };
+
     try {
       journal.write("job_started", { jobId: job.id, attempt: job.attemptsMade, url });
       mkdirSync(jobDir, { recursive: true });
       const expandedUrl = canonicalMediaUrl(await expandUrl(url));
       await rememberCacheUrlMapping(url, expandedUrl);
 
-      const shared0 = probeLocalSharedCache(expandedUrl);
-      if (shared0) {
-        await serveFromSharedCache(
-          shared0,
-          job,
-          started,
-          chatId,
-          messageId,
-          ackMessageId,
-        );
-        return;
-      }
-
       const lockKey = DOWNLOAD_LOCK_PREFIX + getCacheKey(expandedUrl);
       const token = randomUUID();
+      let media: PreparedMedia | undefined;
 
       for (let spin = 0; spin < DOWNLOAD_LOCK_MAX_SPINS; spin++) {
-        const sharedSpin = probeLocalSharedCache(expandedUrl);
-        if (sharedSpin) {
-          await serveFromSharedCache(
-            sharedSpin,
-            job,
-            started,
-            chatId,
-            messageId,
-            ackMessageId,
-          );
-          return;
+        const shared = probeLocalSharedCache(expandedUrl, jobDir);
+        if (shared) {
+          media = { ...shared, status: "cached" };
+          break;
         }
 
-        const acquired = await connection.set(
-          lockKey,
-          token,
-          "EX",
-          DOWNLOAD_LOCK_TTL_SEC,
-          "NX",
-        );
+        const acquired = await connection.set(lockKey, token, "EX", DOWNLOAD_LOCK_TTL_SEC, "NX");
         if (acquired !== "OK") {
-          const w = await waitPeerDownload(
-            expandedUrl,
-            lockKey,
-            DOWNLOAD_LOCK_TTL_SEC * 1000,
-          );
-          if (w !== "retry") {
-            await serveFromSharedCache(
-              w,
-              job,
-              started,
-              chatId,
-              messageId,
-              ackMessageId,
-            );
-            return;
+          const peer = await waitPeerDownload(expandedUrl, lockKey, jobDir, DOWNLOAD_LOCK_TTL_SEC * 1000);
+          if (peer !== "retry") {
+            media = { ...peer, status: "cached" };
+            break;
           }
           await sleep(100 + Math.floor(Math.random() * 120));
           continue;
         }
 
+        const renewal = setInterval(() => {
+          void connection.eval(
+            'if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("expire", KEYS[1], ARGV[2]) end',
+            1, lockKey, token, DOWNLOAD_LOCK_TTL_SEC,
+          ).catch(() => console.warn("Redis: не удалось продлить блокировку загрузки"));
+        }, DOWNLOAD_LOCK_TTL_SEC * 1000 / 3).unref();
+
         try {
-          const sharedInside = probeLocalSharedCache(expandedUrl);
-          if (sharedInside) {
-            await serveFromSharedCache(
-              sharedInside,
-              job,
-              started,
-              chatId,
-              messageId,
-              ackMessageId,
-            );
-            return;
-          }
-
-          const progressCallback = async (percent: number) => {
-            try {
-              await bot.api.editMessageText(
-                chatId,
-                ackMessageId,
-                percent < 100 ? `Загрузка… ${percent}%` : `Обработка…`,
-              );
-            } catch {
-              /* Игнорируем ошибки редактирования (rate limit и т.п.) */
-            }
-          };
-
-          const isPinterest = galleryDlPlatform(expandedUrl) === "pinterest";
-          const pinterestImages = isPinterest
-            ? await tryGalleryDlImages(expandedUrl)
-            : [];
-          let result: { type: "video" | "images"; data: string | string[] };
-          if (pinterestImages.length > 0) {
-            result = { type: "images", data: pinterestImages };
-          } else {
-            try {
-              result = await ytDownload(expandedUrl, raw, progressCallback);
-            } catch (downloadError) {
-              if (
-                isPinterest &&
-                /No video formats found/i.test(String(downloadError))
-              ) {
-                throw new NonRetryableDownloadError(
-                  "Pinterest не отдал публичное изображение или видео без авторизации.",
-                );
-              }
-              throw downloadError;
-            }
-          }
-
-          if (result.type === "video" && isImagePath(result.data as string)) {
-            const galleryImages = await tryGalleryDlImages(expandedUrl);
-            if (galleryImages.length > 0) {
-              result = { type: "images", data: galleryImages };
-            } else {
-              throw new Error(
-                "yt-dlp returned an image file, but no public image URLs could be extracted",
-              );
-            }
-          }
-
-          if (result.type === "images") {
-            console.log(
-              `Processing photo post with ${result.data.length} images`,
-            );
-            const imageUrls = result.data as string[];
-            const downloadedImages = await downloadImages(imageUrls, jobDir);
-
-            if (downloadedImages.length === imageUrls.length && downloadedImages.length > 0) {
-              const totalBytes = downloadedImages.reduce(
-                (sum, img) => sum + statSync(img).size,
-                0,
-              );
-
-              if (totalBytes > MAX_BYTES) {
-                throw new NonRetryableDownloadError(
-                  `Image album too large (${totalBytes} > ${MAX_BYTES})`,
-                );
-              }
-
-              await sendImagesInBatches(
-                chatId,
-                downloadedImages,
-                messageId,
-                ackMessageId,
-                job.id,
-              );
-
-              await recordStat(
-                buildStatPayload(job, started, "success", totalBytes),
-              );
-
-              saveImagesToCache(downloadedImages, expandedUrl);
-
-              downloadedImages.forEach((img) => {
-                try {
-                  rmSync(img, { force: true });
-                } catch {}
-              });
-              return;
-            } else {
-              throw new Error(`Incomplete album: ${downloadedImages.length}/${imageUrls.length} images downloaded`);
-            }
-          }
-
-          const videoPath = result.data as string;
-          if (!existsSync(videoPath)) {
-            throw new Error(
-              `Видео не найдено по пути ${videoPath}. Проверьте лог загрузки.`,
-            );
-          }
-          await ffprobeDurationMs(videoPath);
-          let bytes = statSync(videoPath).size;
-          console.log(`Downloaded ${bytes} bytes`);
-
-          if (bytes > MAX_BYTES) {
-            console.log(
-              `File too large (${bytes} > ${MAX_BYTES}), attempting compression...`,
-            );
-
-            await recompressToTarget(videoPath, out, MAX_BYTES);
-            bytes = statSync(out).size;
-            console.log(`After compression: ${bytes} bytes`);
-
-            if (bytes > MAX_BYTES) {
-              await bot.api.editMessageText(
-                chatId,
-                ackMessageId,
-                `❌ Не могу уложиться в ${SIZE_LIMIT_MB} MB даже после сжатия. Попробуйте другую ссылку.`,
-              );
-              await recordStat(
-                buildStatPayload(job, started, "too_large", bytes),
-              );
-              return;
-            }
-
-            try {
-              rmSync(videoPath, { force: true });
-            } catch {}
-
-            await bot.api.sendChatAction(chatId, "upload_video").catch(() => {});
-            await bot.api.sendVideo(chatId, new InputFile(out), {
-              reply_to_message_id: messageId,
-            });
-            await bot.api.deleteMessage(chatId, ackMessageId).catch(() => {});
-
-            saveToCache(out, expandedUrl);
-            await recordStat(
-              buildStatPayload(job, started, "compressed", bytes),
-            );
-            return;
-          }
-
-          await bot.api.sendChatAction(chatId, "upload_video").catch(() => {});
-          await bot.api.sendVideo(chatId, new InputFile(videoPath), {
-            reply_to_message_id: messageId,
-          });
-          await bot.api.deleteMessage(chatId, ackMessageId).catch(() => {});
-
-          saveToCache(videoPath, expandedUrl);
-          await recordStat(buildStatPayload(job, started, "success", bytes));
-          return;
+          const sharedInside = probeLocalSharedCache(expandedUrl, jobDir);
+          media = sharedInside
+            ? { ...sharedInside, status: "cached" }
+            : await prepareMedia(expandedUrl, jobDir, raw, out, onProgress);
         } finally {
+          clearInterval(renewal);
           await releaseDownloadLock(lockKey, token);
         }
+        break;
       }
 
-      throw new Error(
-        "Не удалось дождаться результата загрузки (превышено число повторов)",
-      );
+      await progressUpdate;
+      if (!media) {
+        throw new Error("Не удалось дождаться результата загрузки (превышено число повторов)");
+      }
+      if (media.kind === "too_large") {
+        await bot.api.editMessageText(
+          chatId,
+          ackMessageId,
+          `❌ Не могу уложиться в ${SIZE_LIMIT_MB} MB даже после сжатия. Попробуйте другую ссылку.`,
+          undefined,
+          telegramTimeout(5000),
+        );
+        await recordStat(buildStatPayload(job, started, "too_large", media.bytes));
+        return;
+      }
+
+      let bytes: number;
+      if (media.kind === "video") {
+        bytes = statSync(media.path).size;
+        await uploadAction(chatId, "upload_video");
+        await bot.api.sendVideo(chatId, new InputFile(media.path), {
+          reply_to_message_id: messageId,
+        });
+        await bot.api.deleteMessage(chatId, ackMessageId, telegramTimeout(5000)).catch(() => {});
+      } else {
+        bytes = media.paths.reduce((sum, image) => sum + statSync(image).size, 0);
+        await sendImagesInBatches(chatId, media.paths, messageId, ackMessageId, job.id);
+      }
+      await recordStat(buildStatPayload(job, started, media.status, bytes));
     } catch (e: unknown) {
+      await progressUpdate;
       const err = e instanceof Error ? e : new Error(String(e));
       journal.write("job_attempt_failed", { jobId: job.id, attempt: job.attemptsMade, error: redact(err.stack || err.message) });
       const decision = failureDecision(err, job.attemptsMade, job.opts.attempts || 1);
       const errorText = decision.message;
       try {
-        await bot.api.editMessageText(chatId, ackMessageId, errorText);
+        await bot.api.editMessageText(chatId, ackMessageId, errorText, undefined, telegramTimeout(5000));
       } catch (editErr: unknown) {
         const desc = (editErr as { description?: string })?.description ?? "";
         if (!desc.includes("message is not modified")) {
-          console.warn("editMessageText failed:", editErr);
+          console.warn("editMessageText failed:", redact(String(editErr)));
         }
       }
       if (decision.terminal) {
@@ -1781,14 +1708,11 @@ const worker = new Worker(
       try {
         rmSync(jobDir, { recursive: true, force: true });
       } catch {}
-      try {
-        rmSync(out, { force: true });
-      } catch {}
     }
   },
   {
     connection,
-    concurrency: Number(process.env.MAX_CONCURRENCY || "1"),
+    concurrency: MAX_CONCURRENCY,
   },
 );
 
@@ -1804,14 +1728,13 @@ worker.on("error", (err) => {
   journal.write("worker_error", { error: redact(err.message) });
 });
 
-cleanCacheOnStartup();
 void statsOutbox.flush().catch(console.error);
 setInterval(() => { void statsOutbox.flush().catch(console.error); }, 30000).unref();
 const CACHE_CLEANUP_INTERVAL_MS =
   Number(process.env.CACHE_CLEANUP_INTERVAL_MINUTES || "60") * 60 * 1000;
-setInterval(cleanCacheOnStartup, CACHE_CLEANUP_INTERVAL_MS);
+setInterval(cleanCache, CACHE_CLEANUP_INTERVAL_MS);
 console.log("🔧 Worker started successfully");
-console.log(`📊 Concurrency: ${process.env.MAX_CONCURRENCY || "1"}`);
+console.log(`📊 Concurrency: ${MAX_CONCURRENCY}`);
 console.log(`📏 Size limit: ${SIZE_LIMIT_MB} MB`);
 console.log(
   redact(`🌐 Proxies: Shadowsocks=${YTDLP_PROXY_SHADOWSOCKS}, Hysteria2=${YTDLP_PROXY_HYSTERIA2}, VLESS=${YTDLP_PROXY_VLESS}`),

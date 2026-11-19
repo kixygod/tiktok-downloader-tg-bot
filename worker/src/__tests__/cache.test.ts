@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { copyFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
-import { publishCachedVideo } from "../cache";
+import { pinCachedFiles, publishCachedAlbum, publishCachedVideo } from "../cache";
 
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs")>();
@@ -12,6 +12,67 @@ vi.mock("node:fs", async (importOriginal) => {
     copyFileSync: vi.fn(actual.copyFileSync),
     renameSync: vi.fn(actual.renameSync),
   };
+});
+
+describe("shared media cache", () => {
+  let dir: string;
+  let album: string;
+  let source: string;
+
+  beforeEach(async () => {
+    const actual = await vi.importActual<typeof import("node:fs")>("node:fs");
+    vi.mocked(copyFileSync).mockReset().mockImplementation(actual.copyFileSync);
+    vi.mocked(renameSync).mockReset().mockImplementation(actual.renameSync);
+    dir = mkdtempSync(join(tmpdir(), "tiktok-shared-cache-"));
+    album = join(dir, "album");
+    source = join(dir, "source.jpg");
+    writeFileSync(source, "photo");
+  });
+
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  it("publishes the album only after every image is ready", () => {
+    const copy = vi.mocked(copyFileSync).getMockImplementation()!;
+    vi.mocked(copyFileSync).mockImplementation((...args) => {
+      expect(existsSync(album)).toBe(false);
+      return copy(...args);
+    });
+
+    publishCachedAlbum([source, source], album);
+
+    expect(JSON.parse(readFileSync(join(album, "manifest.json"), "utf8")))
+      .toEqual({ type: "images", count: 2 });
+    expect(readdirSync(album).sort()).toEqual(["0.jpg", "1.jpg", "manifest.json"]);
+    expect(readdirSync(dir).sort()).toEqual(["album", "source.jpg"]);
+  });
+
+  it("leaves the previous album intact if a replacement copy fails", () => {
+    publishCachedAlbum([source], album);
+
+    expect(() => publishCachedAlbum([source, join(dir, "missing.jpg")], album)).toThrow();
+
+    expect(readdirSync(album).sort()).toEqual(["0.jpg", "manifest.json"]);
+    expect(readdirSync(dir).sort()).toEqual(["album", "source.jpg"]);
+  });
+
+  it("keeps a job's files readable even after the shared cache is deleted", () => {
+    publishCachedAlbum([source], album);
+    const jobDir = join(dir, "job");
+    mkdirSync(jobDir);
+    const pinned = pinCachedFiles([join(album, "0.jpg")], jobDir);
+
+    rmSync(album, { recursive: true });
+
+    expect(pinned?.map(path => readFileSync(path, "utf8"))).toEqual(["photo"]);
+  });
+
+  it("cleans up its partial snapshot if a file has disappeared", () => {
+    const jobDir = join(dir, "job");
+    mkdirSync(jobDir);
+
+    expect(pinCachedFiles([source, join(dir, "missing.jpg")], jobDir)).toBeNull();
+    expect(readdirSync(jobDir)).toEqual([]);
+  });
 });
 
 describe("video cache publication", () => {

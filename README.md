@@ -385,7 +385,7 @@ ADMIN_CHAT_ID=123456789
 POSTGRES_PASSWORD=botpass
 DASHBOARD_BASIC_AUTH=admin:replace_with_a_long_random_password
 SIZE_LIMIT_MB=50
-MAX_CONCURRENCY=2
+MAX_CONCURRENCY=5
 FFMPEG_PRESET=veryfast  # ultrafast — быстрее, veryfast — баланс скорость/качество
 RATE_LIMIT_PER_MINUTE=10  # 0 = без лимита, админы не ограничены
 ```
