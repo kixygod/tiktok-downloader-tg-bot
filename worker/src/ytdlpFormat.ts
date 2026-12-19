@@ -15,6 +15,9 @@ export function isYouTubeUrl(url: string): boolean {
 }
 
 export function ytdlpFormatArgs(url: string): string[] {
+  if (/^https?:\/\/((www\.|old\.|new\.|m\.)?reddit\.com|(v\.)?redd\.it)\//i.test(url)) {
+    return ["-f", "bestvideo+bestaudio/best/bestvideo", "--merge-output-format", "mp4"];
+  }
   if (isYouTubeUrl(url)) {
     return ["-f", YOUTUBE_FORMAT, "--merge-output-format", "mp4"];
   }

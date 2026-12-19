@@ -1,5 +1,5 @@
 /** Платформа источника контента */
-export type Platform = "tiktok" | "youtube" | "vk" | "instagram" | "twitter";
+export type Platform = "tiktok" | "youtube" | "vk" | "instagram" | "twitter" | "reddit";
 
 /** Извлечённая ссылка с платформой */
 export interface ExtractedUrl {

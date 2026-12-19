@@ -10,11 +10,11 @@ export const SUPPORTED_URL_PATTERNS: { pattern: RegExp; platform: string }[] = [
     platform: "bluesky",
   },
   {
-    pattern: /(https?:\/\/(?:www\.|old\.|new\.)?reddit\.com\/(?:r\/[^/\s]+\/comments\/[a-zA-Z0-9]+(?:\/[^\s]*)?|gallery\/[a-zA-Z0-9]+[^\s]*))/gi,
+    pattern: /https?:\/\/(?:(?:www\.|old\.|new\.|m\.)?reddit\.com\/(?:(?:r\/[\w-]+\/|user\/[\w-]+\/)?comments\/|r\/[\w-]+\/s\/|gallery\/)|(?:v\.)?redd\.it\/)[a-z0-9]+(?:[/?#][^\s]*)?/gi,
     platform: "reddit",
   },
   {
-    pattern: /(https?:\/\/redd\.it\/[a-zA-Z0-9]+[^\s]*)/gi,
+    pattern: /https?:\/\/i\.redd\.it\/[\w-]+\.(?:jpe?g|png|webp|gif)(?:\?[^\s]*)?/gi,
     platform: "reddit",
   },
   {

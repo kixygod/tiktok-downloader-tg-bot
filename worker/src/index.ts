@@ -1,3 +1,4 @@
+import { redditMedia } from "./reddit";
 import { Worker, Job } from "bullmq";
 import IORedis from "ioredis";
 import type { JobData } from "./types";
@@ -1515,16 +1516,19 @@ async function prepareMedia(
   out: string,
   onProgress: (percent: number) => void,
 ): Promise<PreparedMedia> {
+  const reddit = await redditMedia(expandedUrl).catch(() => null);
   const isPinterest = galleryDlPlatform(expandedUrl) === "pinterest";
   const pinterestImages = isPinterest
     ? await tryGalleryDlImages(expandedUrl)
     : [];
   let result: { type: "video" | "images"; data: string | string[] };
-  if (pinterestImages.length > 0) {
+  if (reddit?.type === "images") {
+    result = reddit;
+  } else if (pinterestImages.length > 0) {
     result = { type: "images", data: pinterestImages };
   } else {
     try {
-      result = await ytDownload(expandedUrl, raw, onProgress);
+      result = await ytDownload(reddit?.data ?? expandedUrl, raw, onProgress);
     } catch (downloadError) {
       if (
         isPinterest &&
