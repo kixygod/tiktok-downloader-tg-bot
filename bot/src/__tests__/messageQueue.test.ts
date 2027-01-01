@@ -10,10 +10,10 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("grammy", async (importOriginal) => ({
   ...await importOriginal<typeof import("grammy")>(),
-  Bot: vi.fn(() => ({ on: mocks.on, catch: mocks.catch })),
+  Bot: vi.fn(function () { return { on: mocks.on, catch: mocks.catch }; }),
 }));
-vi.mock("bullmq", () => ({ Queue: vi.fn(() => mocks.queue), QueueEvents: vi.fn() }));
-vi.mock("ioredis", () => ({ default: vi.fn(() => mocks.redis) }));
+vi.mock("bullmq", () => ({ Queue: vi.fn(function () { return mocks.queue; }), QueueEvents: vi.fn() }));
+vi.mock("ioredis", () => ({ default: vi.fn(function () { return mocks.redis; }) }));
 vi.mock("fastify", () => ({ default: vi.fn(() => ({})) }));
 vi.mock("undici", () => ({ ProxyAgent: vi.fn(), setGlobalDispatcher: vi.fn() }));
 vi.mock("../db", () => ({

@@ -86,7 +86,7 @@ export function startJobsRetentionSchedule(
       .catch((e) => console.error("Jobs retention purge failed:", e));
   };
   run();
-  setInterval(run, intervalMs);
+  setInterval(run, intervalMs).unref();
   console.log(
     `📅 Очистка jobs: храним ${retentionDays} дн., каждые ${intervalHours} ч`
   );

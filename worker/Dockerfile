@@ -1,13 +1,13 @@
-FROM node:20-alpine AS builder
+FROM node:24-alpine AS builder
 WORKDIR /app
 RUN apk add --no-cache python3 make g++
 COPY package*.json ./
-RUN npm install
+RUN npm ci
 COPY src ./src
 COPY tsconfig.json ./
 RUN npm run build && npm prune --omit=dev
 
-FROM node:20-alpine
+FROM node:24-alpine
 RUN apk add --no-cache ffmpeg python3 py3-pip ca-certificates curl \
   && pip install --no-cache-dir --break-system-packages -U "yt-dlp[default]"
 RUN pip install --no-cache-dir --break-system-packages --timeout 120 --retries 10 "gallery-dl==1.32.14"

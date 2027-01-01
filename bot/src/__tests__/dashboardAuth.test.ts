@@ -26,7 +26,7 @@ describe("dashboard HTTP Basic authentication", () => {
       const anonymous = await app.inject({ method: "GET", url: "/dashboard" });
       expect(anonymous.statusCode).toBe(401);
       expect(anonymous.headers["www-authenticate"]).toBe(
-        'Basic realm="Media Bot Admin"',
+        'Basic realm="Media Bot Admin", charset="UTF-8"',
       );
 
       const rejected = await app.inject({
@@ -36,7 +36,7 @@ describe("dashboard HTTP Basic authentication", () => {
       });
       expect(rejected.statusCode).toBe(401);
       expect(rejected.headers["www-authenticate"]).toBe(
-        'Basic realm="Media Bot Admin"',
+        'Basic realm="Media Bot Admin", charset="UTF-8"',
       );
 
       const accepted = await app.inject({

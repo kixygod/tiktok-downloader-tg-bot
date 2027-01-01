@@ -19,6 +19,8 @@ npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
 package-lock.json
+!bot/package-lock.json
+!worker/package-lock.json
 yarn.lock
 
 # TypeScript build outputs

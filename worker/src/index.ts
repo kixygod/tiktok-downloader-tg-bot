@@ -1,5 +1,5 @@
 import { redditMedia } from "./reddit";
-import { Worker, Job } from "bullmq";
+import { Worker, Job, UnrecoverableError } from "bullmq";
 import IORedis from "ioredis";
 import type { JobData } from "./types";
 import { buildStatPayload } from "./stats";
@@ -1593,6 +1593,7 @@ cleanCache();
 const worker = new Worker(
   queueName,
   async (job: Job) => {
+    const attempt = job.attemptsMade + 1;
     const { url, chatId, messageId, ackMessageId } =
       job.data as JobData;
     const started = Date.now();
@@ -1614,7 +1615,7 @@ const worker = new Worker(
     };
 
     try {
-      journal.write("job_started", { jobId: job.id, attempt: job.attemptsMade, url });
+      journal.write("job_started", { jobId: job.id, attempt, url });
       mkdirSync(jobDir, { recursive: true });
       const expandedUrl = canonicalMediaUrl(await expandUrl(url));
       await rememberCacheUrlMapping(url, expandedUrl);
@@ -1692,8 +1693,8 @@ const worker = new Worker(
     } catch (e: unknown) {
       await progressUpdate;
       const err = e instanceof Error ? e : new Error(String(e));
-      journal.write("job_attempt_failed", { jobId: job.id, attempt: job.attemptsMade, error: redact(err.stack || err.message) });
-      const decision = failureDecision(err, job.attemptsMade, job.opts.attempts || 1);
+      journal.write("job_attempt_failed", { jobId: job.id, attempt, error: redact(err.stack || err.message) });
+      const decision = failureDecision(err, attempt, job.opts.attempts || 1);
       const errorText = decision.message;
       try {
         await bot.api.editMessageText(chatId, ackMessageId, errorText, undefined, telegramTimeout(5000));
@@ -1705,7 +1706,7 @@ const worker = new Worker(
       }
       if (decision.terminal) {
         await recordStat(buildStatPayload(job, started, "failed", 0, redact(err.message).slice(0, 1000)));
-        job.discard();
+        throw new UnrecoverableError(err.message);
       }
       throw err;
     } finally {
@@ -1733,10 +1734,29 @@ worker.on("error", (err) => {
 });
 
 void statsOutbox.flush().catch(console.error);
-setInterval(() => { void statsOutbox.flush().catch(console.error); }, 30000).unref();
+const flushTimer = setInterval(() => { void statsOutbox.flush().catch(console.error); }, 30000).unref();
 const CACHE_CLEANUP_INTERVAL_MS =
   Number(process.env.CACHE_CLEANUP_INTERVAL_MINUTES || "60") * 60 * 1000;
-setInterval(cleanCache, CACHE_CLEANUP_INTERVAL_MS);
+const cleanupTimer = setInterval(cleanCache, CACHE_CLEANUP_INTERVAL_MS);
+
+let stopping = false;
+async function shutdown() {
+  if (stopping) return;
+  stopping = true;
+  clearInterval(cleanupTimer);
+  clearInterval(flushTimer);
+  try {
+    await worker.close();
+    await statsOutbox.flush();
+    await connection.quit();
+  } catch (error) {
+    console.error("Worker shutdown failed:", redact(String(error)));
+    process.exit(1);
+  }
+}
+process.on("SIGTERM", shutdown);
+process.on("SIGINT", shutdown);
+
 console.log("🔧 Worker started successfully");
 console.log(`📊 Concurrency: ${MAX_CONCURRENCY}`);
 console.log(`📏 Size limit: ${SIZE_LIMIT_MB} MB`);

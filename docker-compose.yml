@@ -86,6 +86,7 @@ services:
 
   bot:
     build: ./bot
+    stop_grace_period: 45s
     environment:
       USE_XRAY: ${USE_XRAY:-true}
       BOT_TOKEN: ${BOT_TOKEN}
@@ -119,6 +120,7 @@ services:
 
   worker:
     build: ./worker
+    stop_grace_period: 3m
     environment:
       USE_XRAY: ${USE_XRAY:-true}
       REDIS_URL: redis://redis:6379

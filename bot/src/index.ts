@@ -404,7 +404,7 @@ async function getCachedAvatarPath(userId: number): Promise<string | null> {
 async function startServer() {
   const dashboardEvents = new DashboardEventBus();
   const queueEvents = new QueueEvents(queueName, {
-    connection: connection.duplicate(),
+    connection,
   });
   queueEvents.on("error", (error) => {
     fastify.log.warn({ error }, "Dashboard queue event stream disconnected");
@@ -436,7 +436,7 @@ async function startServer() {
     }).finally(() => { checkingStorage = false; });
   }, 20000);
   heartbeat.unref();
-  fastify.addHook("onClose", async () => {
+  fastify.addHook("preClose", async () => {
     clearInterval(heartbeat);
     dashboardEvents.close();
     await queueEvents.close();
@@ -1012,8 +1012,27 @@ async function main() {
       .catch(() => {});
   }
 
-  bot.start();
+  const polling = bot.start();
+  let stopping = false;
+  const shutdown = async () => {
+    if (stopping) return;
+    stopping = true;
+    try {
+      await bot.stop();
+      await polling;
+      await fastify.close();
+      await queue.close();
+      await connection.quit();
+      await pool.end();
+    } catch (error) {
+      console.error("Bot shutdown failed:", safeErrorCode(error));
+      process.exit(1);
+    }
+  };
+  process.on("SIGTERM", shutdown);
+  process.on("SIGINT", shutdown);
   console.log("🤖 Bot polling started");
+  await polling;
 }
 
 main().catch((err) => {

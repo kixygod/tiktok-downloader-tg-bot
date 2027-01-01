@@ -14,13 +14,13 @@
   "dependencies": {
     "grammy": "^1.20.3",
     "@grammyjs/runner": "^1.0.4",
-    "fastify": "^4.25.2",
-    "@fastify/basic-auth": "^4.0.0",
-    "bullmq": "^4.15.4",
+    "fastify": "^5.12.10",
+    "@fastify/basic-auth": "^6.3.1",
+    "bullmq": "^6.9.13",
     "ioredis": "^5.3.2",
     "pg": "^8.13.0",
     "https-proxy-agent": "^7.0.2",
-    "undici": "^6.0.0"
+    "undici": "^6.29.2"
   },
   "devDependencies": {
     "chart.js": "4.4.8",
@@ -28,7 +28,7 @@
     "@types/pg": "^8.11.0",
     "typescript": "^5.3.2",
     "tsx": "^4.6.0",
-    "vitest": "^2.0.0"
+    "vitest": "^4.1.12"
   },
   "engines": {
     "node": ">=20.0.0"

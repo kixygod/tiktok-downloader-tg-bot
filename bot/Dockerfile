@@ -1,8 +1,8 @@
-FROM node:20-alpine AS builder
+FROM node:24-alpine AS builder
 WORKDIR /app
 RUN apk add --no-cache python3 make g++
 COPY package*.json ./
-RUN npm install
+RUN npm ci
 COPY src ./src
 COPY tsconfig.json ./
 COPY dashboard.html ./
@@ -12,7 +12,7 @@ RUN npm run build \
   && cp node_modules/chart.js/dist/chart.umd.js vendor/chart.umd.js \
   && npm prune --omit=dev
 
-FROM node:20-alpine
+FROM node:24-alpine
 WORKDIR /app
 COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/node_modules ./node_modules
