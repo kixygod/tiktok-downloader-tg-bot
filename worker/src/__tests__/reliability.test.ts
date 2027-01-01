@@ -80,3 +80,12 @@ describe("photo delivery fallback", () => {
     expect(shouldFallbackToDocument(new Error("Forbidden: bot was blocked by the user"))).toBe(false);
   });
 });
+
+it("explains an inaccessible Instagram post only after the public fallbacks fail", () => {
+  const err = new Error("No video formats found | fallback: Instagram сейчас не отдал медиа без авторизации");
+  err.name = "NonRetryableDownloadError";
+  const result = failureDecision(err, 1, 3);
+  expect(result.terminal).toBe(true);
+  expect(result.message).toContain("без входа");
+  expect(failureDecision(new Error("Instagram timeout"), 1, 3).terminal).toBe(false);
+});

@@ -10,8 +10,10 @@ function mediaUrl(value: unknown): string | null {
   }
 }
 
+export type AlbumItem = string | { video: string };
+
 // Instagram embeds can store the post as a JSON string inside the page config.
-export function instagramEmbedImages(html: string, shortcode: string): string[] {
+export function instagramEmbedAlbum(html: string, shortcode: string): AlbumItem[] {
   const match = html.match(/"contextJSON"\s*:\s*("(?:\\.|[^"\\])*")/);
   if (match) {
     try {
@@ -23,14 +25,18 @@ export function instagramEmbedImages(html: string, shortcode: string): string[] 
           if (!Array.isArray(edges) || !edges.length) return [];
           const count = post.edge_sidecar_to_children.count;
           if (count != null && count !== edges.length) return [];
-          const images: string[] = [];
+          if (edges.length > 20) return [];
+          const items: AlbumItem[] = [];
           for (const edge of edges) {
             const node = edge?.node;
-            const url = mediaUrl(node?.display_url);
-            if (!url || node.is_video || node.__typename !== "GraphImage") return [];
-            images.push(url);
+            if (!node) return [];
+            const video = node.is_video === true || node.__typename === "GraphVideo";
+            if (!video && node.is_video !== false && node.__typename !== "GraphImage") return [];
+            const url = mediaUrl(video ? node.video_url : node.display_url);
+            if (!url) return [];
+            items.push(video ? { video: url } : url);
           }
-          return images;
+          return items;
         }
         if (post.__typename !== "GraphImage") return [];
         const url = mediaUrl(post.display_url);

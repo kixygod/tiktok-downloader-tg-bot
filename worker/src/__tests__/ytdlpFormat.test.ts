@@ -33,3 +33,11 @@ describe("ytdlpFormatArgs", () => {
     ]);
   });
 });
+
+it.each(["https://pin.it/example", "https://www.pinterest.com/pin/1234/"])(
+  "merges separate Pinterest tracks for %s", url => {
+    expect(ytdlpFormatArgs(url)).toEqual([
+      "-f", "bestvideo[ext=mp4]+bestaudio/best/bestvideo", "--merge-output-format", "mp4",
+    ]);
+  },
+);

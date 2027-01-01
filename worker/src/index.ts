@@ -1,4 +1,4 @@
-import { instagramEmbedImages } from "./instagram";
+import { instagramEmbedAlbum, type AlbumItem } from "./instagram";
 import { redditMedia } from "./reddit";
 import { Worker, Job, UnrecoverableError } from "bullmq";
 import IORedis from "ioredis";
@@ -711,29 +711,40 @@ async function downloadSingleImage(
   return null;
 }
 
-async function downloadImages(imageUrls: string[], imageDir: string): Promise<string[]> {
-  const downloadedImages: (string | null)[] = new Array(imageUrls.length);
+async function downloadAlbum(items: AlbumItem[], jobDir: string): Promise<string[]> {
+  const files: (string | null)[] = new Array(items.length);
 
   for (
     let chunkStart = 0;
-    chunkStart < imageUrls.length;
+    chunkStart < items.length;
     chunkStart += IMAGE_DOWNLOAD_CONCURRENCY
   ) {
-    const chunk = imageUrls.slice(
+    const chunk = items.slice(
       chunkStart,
       chunkStart + IMAGE_DOWNLOAD_CONCURRENCY,
     );
     const results = await Promise.all(
-      chunk.map((url, idx) =>
-        downloadSingleImage(url, chunkStart + idx, imageUrls.length, imageDir),
-      ),
+      chunk.map(async (item, idx) => {
+        const index = chunkStart + idx;
+        if (typeof item === "string") {
+          return downloadSingleImage(item, index, items.length, jobDir);
+        }
+        const file = path.join(jobDir, "clip_" + index + ".mp4");
+        try {
+          await run("curl", ["--max-filesize", String(MAX_BYTES), "--proto", "=https", "-o", file, item.video]);
+          await ffprobeDurationMs(file);
+          return file;
+        } catch {
+          return null;
+        }
+      }),
     );
     for (let i = 0; i < results.length; i++) {
-      downloadedImages[chunkStart + i] = results[i];
+      files[chunkStart + i] = results[i];
     }
   }
 
-  return downloadedImages.filter((p): p is string => p !== null);
+  return files.filter((p): p is string => p !== null);
 }
 
 function telegramTimeout(ms: number) {
@@ -745,17 +756,17 @@ async function uploadAction(chatId: number, action: "upload_photo" | "upload_doc
   await bot.api.sendChatAction(chatId, action, undefined, telegramTimeout(3000)).catch(() => {});
 }
 
-async function sendImagesInBatches(
+async function sendAlbumInBatches(
   chatId: number,
-  images: string[],
+  files: string[],
   messageId: number,
   ackMessageId: number,
   jobId?: string,
 ) {
   const batchSize = 10;
 
-  for (let i = 0; i < images.length; i += batchSize) {
-    const batch = images.slice(i, i + batchSize);
+  for (let i = 0; i < files.length; i += batchSize) {
+    const batch = files.slice(i, i + batchSize);
 
     try {
       await uploadAction(chatId, "upload_photo");
@@ -763,14 +774,16 @@ async function sendImagesInBatches(
 
       const delivery = await sendWithDocumentFallback(
         async () => {
-          if (batch.length === 1) {
+          if (batch.length === 1 && batch[0].endsWith(".mp4")) {
+            await bot.api.sendVideo(chatId, new InputFile(batch[0]), { reply_to_message_id: messageId });
+          } else if (batch.length === 1) {
             await bot.api.sendPhoto(chatId, new InputFile(batch[0]), {
               reply_to_message_id: messageId,
             });
           } else {
-            const media = batch.map((img) => ({
-              type: "photo" as const,
-              media: new InputFile(img),
+            const media = batch.map((file) => ({
+              type: file.endsWith(".mp4") ? "video" as const : "photo" as const,
+              media: new InputFile(file),
             }));
             await bot.api.sendMediaGroup(chatId, media, {
               reply_to_message_id: messageId,
@@ -790,7 +803,7 @@ async function sendImagesInBatches(
             await bot.api.sendDocument(chatId, new InputFile(batch[imageIndex]), {
               reply_to_message_id: messageId,
               ...(imageIndex === 0
-                ? { caption: "Telegram не смог показать фото, поэтому отправляю его как файл." }
+                ? { caption: "Telegram не смог показать медиа, отправляю файлом." }
                 : {}),
             });
           }
@@ -812,7 +825,7 @@ async function sendImagesInBatches(
         });
       }
 
-      if (i + batchSize < images.length) {
+      if (i + batchSize < files.length) {
         await sleep(1000);
       }
     } catch (e) {
@@ -1107,7 +1120,7 @@ function parseMp4UrlsFromHtml(html: string): string[] {
 async function tryInstagramPublicEmbed(
   pageUrl: string,
   outPath: string,
-): Promise<{ type: "video"; data: string } | { type: "images"; data: string[] } | null> {
+): Promise<{ type: "video"; data: string } | null> {
   const shortcode = instagramShortcodeFromUrl(pageUrl);
   if (!shortcode) return null;
 
@@ -1119,13 +1132,6 @@ async function tryInstagramPublicEmbed(
       });
       if (!res.ok) continue;
       const html = await res.text();
-      const images = instagramEmbedImages(html, shortcode);
-      if (images.length) {
-        journal.write("fallback_succeeded", {
-          platform: "instagram", service: "embed", type: "images", count: images.length,
-        });
-        return { type: "images", data: images };
-      }
       const videoUrls = parseInstagramVideoUrlsFromEmbedHtml(html);
       for (const vu of videoUrls) {
         try {
@@ -1512,6 +1518,18 @@ type PreparedMedia =
   | { kind: "images"; paths: string[]; status: "cached" | "success" }
   | { kind: "too_large"; bytes: number };
 
+async function prepareAlbum(items: AlbumItem[], jobDir: string, url: string): Promise<PreparedMedia> {
+  const paths = await downloadAlbum(items, jobDir);
+  if (!paths.length || paths.length !== items.length) {
+    throw new Error("Incomplete album: " + paths.length + "/" + items.length + " downloaded");
+  }
+  const bytes = paths.reduce((sum, file) => sum + statSync(file).size, 0);
+  if (bytes > MAX_BYTES) return { kind: "too_large", bytes };
+  // The shared image cache only supports JPEG files.
+  if (items.every(item => typeof item === "string")) saveImagesToCache(paths, url);
+  return { kind: "images", paths, status: "success" };
+}
+
 async function prepareMedia(
   expandedUrl: string,
   jobDir: string,
@@ -1519,8 +1537,21 @@ async function prepareMedia(
   out: string,
   onProgress: (percent: number) => void,
 ): Promise<PreparedMedia> {
+  // yt-dlp with --no-playlist can silently return just one clip from a carousel.
+  const platform = galleryDlPlatform(expandedUrl);
+  const code = platform === "instagram" && new URL(expandedUrl).pathname.startsWith("/p/")
+    ? instagramShortcodeFromUrl(expandedUrl) : null;
+  if (code) {
+    const items = await fetch("https://www.instagram.com/p/" + code + "/embed/", {
+      signal: AbortSignal.timeout(8000),
+    }).then(async res => res.ok ? instagramEmbedAlbum(await res.text(), code) : []).catch(() => []);
+    if (items.length) {
+      journal.write("album_found", { platform: "instagram", service: "embed", count: items.length });
+      return prepareAlbum(items, jobDir, expandedUrl);
+    }
+  }
   const reddit = await redditMedia(expandedUrl).catch(() => null);
-  const isPinterest = galleryDlPlatform(expandedUrl) === "pinterest";
+  const isPinterest = platform === "pinterest";
   const pinterestImages = isPinterest
     ? await tryGalleryDlImages(expandedUrl)
     : [];
@@ -1557,17 +1588,7 @@ async function prepareMedia(
   }
 
   if (result.type === "images") {
-    const imageUrls = result.data as string[];
-    const images = await downloadImages(imageUrls, jobDir);
-    if (images.length !== imageUrls.length || images.length === 0) {
-      throw new Error(`Incomplete album: ${images.length}/${imageUrls.length} images downloaded`);
-    }
-    const bytes = images.reduce((sum, image) => sum + statSync(image).size, 0);
-    if (bytes > MAX_BYTES) {
-      throw new NonRetryableDownloadError(`Image album too large (${bytes} > ${MAX_BYTES})`);
-    }
-    saveImagesToCache(images, expandedUrl);
-    return { kind: "images", paths: images, status: "success" };
+    return prepareAlbum(result.data as string[], jobDir, expandedUrl);
   }
 
   const videoPath = result.data as string;
@@ -1672,7 +1693,7 @@ const worker = new Worker(
         await bot.api.editMessageText(
           chatId,
           ackMessageId,
-          `❌ Не могу уложиться в ${SIZE_LIMIT_MB} MB даже после сжатия. Попробуйте другую ссылку.`,
+          `❌ Размер медиа превышает лимит ${SIZE_LIMIT_MB} МБ. Попробуйте другую ссылку.`,
           undefined,
           telegramTimeout(5000),
         );
@@ -1690,7 +1711,7 @@ const worker = new Worker(
         await bot.api.deleteMessage(chatId, ackMessageId, telegramTimeout(5000)).catch(() => {});
       } else {
         bytes = media.paths.reduce((sum, image) => sum + statSync(image).size, 0);
-        await sendImagesInBatches(chatId, media.paths, messageId, ackMessageId, job.id);
+        await sendAlbumInBatches(chatId, media.paths, messageId, ackMessageId, job.id);
       }
       await recordStat(buildStatPayload(job, started, media.status, bytes));
     } catch (e: unknown) {

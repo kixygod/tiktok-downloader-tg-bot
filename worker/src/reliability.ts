@@ -35,6 +35,12 @@ export function failureDecision(error: Error, attemptsMade: number, attempts: nu
     (!error.message.includes(" | fallback:") && /log in for access|login required|video unavailable/i.test(error.message));
   const telegramRejected = isPermanentTelegramFailure(error);
   const diskFull = /ENOSPC|no space left on device/i.test(error.message);
+  if (error.name === "NonRetryableDownloadError" && /Instagram сейчас не отдал медиа/.test(error.message)) {
+    return {
+      terminal: true,
+      message: "❌ Instagram не отдал публикацию. Проверьте, открывается ли она без входа в аккаунт.",
+    };
+  }
   const terminal = restricted || telegramRejected || diskFull || error.name === "NonRetryableDownloadError" || attemptsMade >= attempts;
   return {
     terminal,
