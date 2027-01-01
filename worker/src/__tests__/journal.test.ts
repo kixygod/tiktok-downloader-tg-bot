@@ -25,3 +25,20 @@ describe('persistent journal', () => {
   expect(readdirSync(dir)).toHaveLength(0);
  });
 });
+
+it("keeps operational diagnostics separate from the statistics payload", () => {
+  const dir = temp();
+  const payload = {
+    platform: "instagram", username: "synthetic", first_name: "test",
+    chat_id: 123, user_id: 456, source_message_id: 7, jobId: "123:7:1",
+    url: "https://example.org/post", status: "failed",
+    error_message: "HTTP 403 https://example.org/path?key=private job 123:7:1",
+  };
+  new Journal(dir).write("job_result", payload);
+  const event = JSON.parse(readFileSync(join(dir, "events.jsonl"), "utf8"));
+  expect(event).toEqual({
+    time: new Date(event.time).toISOString(), event: "job_result", platform: "instagram",
+    status: "failed", error_message: "HTTP 403 [URL] job [JOB]",
+  });
+  expect(payload.error_message).toContain("key=private");
+});

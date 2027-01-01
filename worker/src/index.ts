@@ -1,3 +1,4 @@
+import { instagramEmbedImages } from "./instagram";
 import { redditMedia } from "./reddit";
 import { Worker, Job, UnrecoverableError } from "bullmq";
 import IORedis from "ioredis";
@@ -1106,23 +1107,25 @@ function parseMp4UrlsFromHtml(html: string): string[] {
 async function tryInstagramPublicEmbed(
   pageUrl: string,
   outPath: string,
-): Promise<{ type: "video"; data: string } | null> {
+): Promise<{ type: "video"; data: string } | { type: "images"; data: string[] } | null> {
   const shortcode = instagramShortcodeFromUrl(pageUrl);
   if (!shortcode) return null;
 
   for (const embedUrl of instagramEmbedCandidateUrls(pageUrl, shortcode)) {
     try {
       const res = await fetch(embedUrl, {
-        headers: {
-          "User-Agent": INSTAGRAM_UA,
-          Accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
-          "Accept-Language": "en-US,en;q=0.9",
-        },
         redirect: "follow",
         signal: AbortSignal.timeout(20000),
       });
       if (!res.ok) continue;
       const html = await res.text();
+      const images = instagramEmbedImages(html, shortcode);
+      if (images.length) {
+        journal.write("fallback_succeeded", {
+          platform: "instagram", service: "embed", type: "images", count: images.length,
+        });
+        return { type: "images", data: images };
+      }
       const videoUrls = parseInstagramVideoUrlsFromEmbedHtml(html);
       for (const vu of videoUrls) {
         try {
@@ -1136,7 +1139,7 @@ async function tryInstagramPublicEmbed(
         }
       }
     } catch (e) {
-      console.log(`Instagram embed не сработал (${embedUrl}): ${e}`);
+      console.log(`Instagram embed не сработал: ${e}`);
     }
   }
   return null;
@@ -1181,7 +1184,7 @@ async function tryInstagramMirrorSources(
         try {
           await downloadVideo(vu, outPath);
           if (existsSync(outPath) && statSync(outPath).size > 0) {
-            console.log(`✅ Instagram: скачано через mirror (${mirrorUrl})`);
+            console.log("✅ Instagram: скачано через зеркало");
             return { type: "video", data: outPath };
           }
         } catch {
@@ -1189,7 +1192,7 @@ async function tryInstagramMirrorSources(
         }
       }
     } catch (e) {
-      console.log(`Instagram mirror не сработал (${mirrorUrl}): ${e}`);
+      console.log(`Instagram mirror не сработал: ${e}`);
     }
   }
 
@@ -1615,7 +1618,7 @@ const worker = new Worker(
     };
 
     try {
-      journal.write("job_started", { jobId: job.id, attempt, url });
+      journal.write("job_started", { jobId: job.id, attempt, platform: job.data.platform });
       mkdirSync(jobDir, { recursive: true });
       const expandedUrl = canonicalMediaUrl(await expandUrl(url));
       await rememberCacheUrlMapping(url, expandedUrl);

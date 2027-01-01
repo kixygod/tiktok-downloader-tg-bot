@@ -3,12 +3,26 @@ import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { redact } from "./reliability";
 
+// Statistics and the delivery outbox retain their own payload. The diagnostic
+// journal only needs operational fields, never Telegram identity or source URLs.
+const journalFields = new Set([
+  "platform", "attempt", "batch", "bytes", "count", "duration_ms", "route",
+  "service", "status", "type", "error", "error_message",
+]);
+
 export class Journal {
   constructor(private dir: string, private maxBytes = 2 * 1024 * 1024) {
     mkdirSync(dir, { recursive: true });
   }
   write(event: string, fields: Record<string, unknown> = {}): void {
-    const line = redact(JSON.stringify({ time: new Date().toISOString(), event, ...fields }));
+    const details = Object.fromEntries(
+      Object.entries(fields).filter(([key]) => journalFields.has(key)),
+    );
+    const line = JSON.stringify({ time: new Date().toISOString(), event, ...details },
+      (key, value) => typeof value === "string" && (key === "error" || key === "error_message")
+        ? redact(value).replace(/https?:\/\/\S+/gi, "[URL]").replace(/-?\d+:\d+:\d+/g, "[JOB]")
+        : value,
+    );
     console.log(line);
     try {
       const file = join(this.dir, "events.jsonl");
